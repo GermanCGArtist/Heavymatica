@@ -1,26 +1,26 @@
 package dev.heavymatica.export;
 
 import dev.heavymatica.HeavymaticaMod;
+import dev.heavymatica.core.HeavymaticRegion;
 import dev.heavymatica.place.HeavymaticPlacement;
 import dev.heavymatica.place.PlacementStore;
 import dev.vitruvius.api.FolderActionContext;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * "Export" on a folder row: scans the folder's heavymatics one after another with {@link TerrainScanner}, then copies
- * and saves one combined text (see {@link FolderExportText}). Client thread only.
+ * "Export" on a folder row or group selection: queues a job that scans the heavymatics with {@link TerrainScanner}
+ * and streams one combined text directly to disk (and to clipboard if within size limits). Client thread only.
  */
 public final class FolderExport {
     private static Job running;
@@ -29,52 +29,76 @@ public final class FolderExport {
 
     /** The folder action handler. */
     public static void run(FolderActionContext ctx) {
-        if (running != null) {
-            chat("A folder export is already running (" + running.folderName + ").");
-            return;
-        }
         Set<String> ids = new HashSet<>(ctx.entryIds());
         List<HeavymaticPlacement> placements = new ArrayList<>();
         for (HeavymaticPlacement p : PlacementStore.all()) if (ids.contains(p.entryId())) placements.add(p);
         if (placements.isEmpty()) {
-            chat("No heavymatics in folder " + ctx.folderName() + ".");
+            ExportQueue.chat("No heavymatics in folder " + ctx.folderName() + ".");
             return;
         }
         List<String> order = ctx.entryIds();   // keep the folder's list order
         placements.sort(Comparator.comparingInt(p -> order.indexOf(p.entryId())));
-        chat("Scanning folder " + ctx.folderName() + " (" + placements.size() + " heavymatics)...");
-        running = new Job(ctx.folderName(), placements);
-        running.startNext();
+        ExportQueue.enqueue("folder " + ctx.folderName(), () -> startJob(ctx.folderName(), placements, true));
     }
 
     /**
-     * Scans a given list of placements (they need not be in the store: array copies are stand-alone snapshots) and
-     * copies one combined text named {@code name}, like a folder export.
+     * Queues scanning of a given list of placements (they need not be in the store: array copies are stand-alone
+     * snapshots) and writes one combined text named {@code name}.
      */
     public static void runGroup(String name, List<HeavymaticPlacement> placements) {
-        if (running != null) {
-            chat("An export is already running (" + running.folderName + ").");
-            return;
-        }
         if (placements.isEmpty()) {
-            chat("No heavymatics to export.");
+            ExportQueue.chat("No heavymatics to export.");
             return;
         }
-        chat("Scanning " + name + " (" + placements.size() + " heavymatics)...");
-        running = new Job(name, new ArrayList<>(placements));
+        List<HeavymaticPlacement> copy = new ArrayList<>(placements);
+        ExportQueue.enqueue(name, () -> startJob(name, copy, false));
+    }
+
+    private static void startJob(String name, List<HeavymaticPlacement> placements, boolean isFolder) {
+        Path file = FabricLoader.getInstance().getConfigDir().resolve("heavymatica").resolve("exports")
+                .resolve(LlmExportText.sanitize(name) + ".txt");
+        ExportQueue.StreamingSink sink;
+        try {
+            sink = new ExportQueue.StreamingSink(file);
+            writeHeader(name, placements, sink);
+        } catch (IOException e) {
+            HeavymaticaMod.LOGGER.warn("could not open folder export file", e);
+            ExportQueue.chat("Exporting " + name + " failed: " + e.getMessage());
+            ExportQueue.finishCurrent();
+            return;
+        }
+        ExportQueue.chat((isFolder ? "Scanning folder " : "Scanning ") + name + " (" + placements.size() + " heavymatics)...");
+        running = new Job(name, placements, file, sink);
         running.startNext();
+    }
+
+    private static void writeHeader(String folderName, List<HeavymaticPlacement> placements, Appendable out) throws IOException {
+        out.append("// Folder ").append(folderName).append(": ").append(Integer.toString(placements.size()))
+                .append(placements.size() == 1 ? " heavymatic" : " heavymatics").append('\n');
+        Map<String, List<String>> owners = new LinkedHashMap<>();
+        for (HeavymaticPlacement p : placements) {
+            for (HeavymaticRegion r : p.spec().regions()) {
+                owners.computeIfAbsent(p.manhattanAreaName(r), k -> new ArrayList<>()).add(p.manhattanName());
+            }
+        }
+        for (Map.Entry<String, List<String>> e : owners.entrySet()) {
+            if (e.getValue().size() > 1) {
+                out.append("// Note: Manhattan area \"").append(e.getKey()).append("\" is defined by ")
+                        .append(Integer.toString(e.getValue().size())).append(" heavymatics (")
+                        .append(String.join(", ", e.getValue())).append("); the later definition wins.\n");
+            }
+        }
     }
 
     public static boolean isRunning() {
         return running != null;
     }
 
-    /** Called every client tick: restarts the current scan if a single export of the same placement replaced it. */
+    /** Called every client tick: restarts the current scan if it was unexpectedly dropped while still in a world. */
     static void tick() {
         Job j = running;
         if (j == null || j.current == null || TerrainScanner.isScanning(j.current)) return;
-        if (Minecraft.getInstance().level == null) return;   // the scanner drops everything without a world
-        // Lost its scan (a single export replaced it, or the callback failed): retry a few times, then skip it.
+        if (Minecraft.getInstance().level == null) return;
         if (++j.restarts <= 3) {
             j.startCurrent();
         } else {
@@ -86,20 +110,31 @@ public final class FolderExport {
 
     /** Drops a running folder export silently (disconnect). */
     static void cancel() {
+        Job j = running;
         running = null;
+        if (j != null) {
+            try {
+                j.sink.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private static final class Job {
         final String folderName;
         final List<HeavymaticPlacement> placements;
-        final List<FolderExportText.Block> blocks = new ArrayList<>();
+        final Path file;
+        final ExportQueue.StreamingSink sink;
+        int written;
         int next;
         int restarts;
         HeavymaticPlacement current;
 
-        Job(String folderName, List<HeavymaticPlacement> placements) {
+        Job(String folderName, List<HeavymaticPlacement> placements, Path file, ExportQueue.StreamingSink sink) {
             this.folderName = folderName;
             this.placements = placements;
+            this.file = file;
+            this.sink = sink;
         }
 
         void startNext() {
@@ -117,9 +152,13 @@ public final class FolderExport {
             HeavymaticPlacement p = current;
             TerrainScanner.start(p, scans -> {
                 if (running != this || current != p) return;
-                List<String> areas = new ArrayList<>();
-                p.spec().regions().forEach(r -> areas.add(p.manhattanAreaName(r)));
-                blocks.add(new FolderExportText.Block(p.manhattanName(), areas, LlmExportText.build(p, scans)));
+                try {
+                    sink.append('\n');
+                    LlmExportText.writeTo(p, scans, sink);
+                    written++;
+                } catch (IOException e) {
+                    HeavymaticaMod.LOGGER.warn("folder export write failed for {}", p.presetName(), e);
+                }
                 next++;
                 startNext();
             });
@@ -128,25 +167,21 @@ public final class FolderExport {
 
     private static void finish(Job j) {
         running = null;
-        String text = FolderExportText.combine(j.folderName, j.blocks);
-        int lines = LlmExportText.lineCount(text);
-        Minecraft mc = Minecraft.getInstance();
-        mc.keyboardHandler.setClipboard(text);
-        Path file = FabricLoader.getInstance().getConfigDir().resolve("heavymatica").resolve("exports")
-                .resolve(LlmExportText.sanitize(j.folderName) + ".txt");
-        String head = "Copied folder " + j.folderName + ": " + j.blocks.size() + " heavymatics (" + lines + " lines)";
-        try {
-            Files.createDirectories(file.getParent());
-            Files.writeString(file, text, StandardCharsets.UTF_8);
-            chat(head + ", also saved to " + file);
+        try (ExportQueue.StreamingSink sink = j.sink) {
+            long lines = sink.lineCount();
+            String head = (j.sink.copiedToClipboard() ? "Copied " : "Saved ") + "folder " + j.folderName + ": "
+                    + j.written + " heavymatics (" + lines + " lines)";
+            if (sink.copiedToClipboard()) {
+                Minecraft.getInstance().keyboardHandler.setClipboard(sink.clipboardText());
+                ExportQueue.chat(head + ", also saved to " + j.file);
+            } else {
+                ExportQueue.chat(head + " to " + j.file + " (too large for clipboard)");
+            }
         } catch (IOException e) {
-            HeavymaticaMod.LOGGER.warn("could not save folder export", e);
-            chat(head + "; saving to file failed: " + e.getMessage());
+            HeavymaticaMod.LOGGER.warn("could not finalize folder export", e);
+            ExportQueue.chat("Saving folder export " + j.folderName + " failed: " + e.getMessage());
+        } finally {
+            ExportQueue.finishCurrent();
         }
-    }
-
-    private static void chat(String msg) {
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(msg));
     }
 }

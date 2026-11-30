@@ -6,25 +6,30 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
 /**
- * "Export for Manhattan / LLM": starts a background terrain scan, then copies the text to the clipboard and saves it
- * to config/heavymatica/exports/. Client thread only.
+ * "Export for Manhattan / LLM": queues a multi-threaded terrain scan, then streams the text to
+ * config/heavymatica/exports/ and copies it to the clipboard when within size limits. Client thread only.
  */
 public final class LlmExport {
     private LlmExport() {}
 
-    /** Starts the export; progress and the result are reported in chat. */
+    /** Enqueues the export; progress and the result are reported in chat. */
     public static void start(HeavymaticPlacement placement) {
-        chat("Scanning " + placement.presetName() + "...");
-        TerrainScanner.start(placement, scans -> finish(placement, scans));
+        ExportQueue.enqueue(placement.presetName(), () -> {
+            ExportQueue.chat("Scanning " + placement.presetName() + "...");
+            TerrainScanner.start(placement, scans -> {
+                try {
+                    finish(placement, scans);
+                } finally {
+                    ExportQueue.finishCurrent();
+                }
+            });
+        });
     }
 
     /** 0..1 while an export of this placement is scanning, -1 otherwise (for a progress label on the button). */
@@ -32,7 +37,7 @@ public final class LlmExport {
         return TerrainScanner.progress(placement);
     }
 
-    /** Registers the tick that runs the scans. Called once at start. */
+    /** Registers the tick and disconnect handlers. Called once at start. */
     public static void init() {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             TerrainScanner.tick();
@@ -41,28 +46,25 @@ public final class LlmExport {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             TerrainScanner.cancelAll();
             FolderExport.cancel();
+            ExportQueue.clear();
         });
     }
 
     private static void finish(HeavymaticPlacement p, List<RegionScan> scans) {
-        String text = LlmExportText.build(p, scans);
-        int lines = LlmExportText.lineCount(text);
-        Minecraft mc = Minecraft.getInstance();
-        mc.keyboardHandler.setClipboard(text);
         Path file = FabricLoader.getInstance().getConfigDir().resolve("heavymatica").resolve("exports")
                 .resolve(LlmExportText.sanitize(p.presetName()) + ".txt");
-        try {
-            Files.createDirectories(file.getParent());
-            Files.writeString(file, text, StandardCharsets.UTF_8);
-            chat("Copied " + p.presetName() + " for Manhattan / LLM (" + lines + " lines), also saved to " + file);
+        try (ExportQueue.StreamingSink sink = new ExportQueue.StreamingSink(file)) {
+            LlmExportText.writeTo(p, scans, sink);
+            long lines = sink.lineCount();
+            if (sink.copiedToClipboard()) {
+                Minecraft.getInstance().keyboardHandler.setClipboard(sink.clipboardText());
+                ExportQueue.chat("Copied " + p.presetName() + " for Manhattan / LLM (" + lines + " lines), also saved to " + file);
+            } else {
+                ExportQueue.chat("Saved " + p.presetName() + " for Manhattan / LLM (" + lines + " lines) to " + file + " (too large for clipboard)");
+            }
         } catch (IOException e) {
             HeavymaticaMod.LOGGER.warn("could not save export", e);
-            chat("Copied " + p.presetName() + " for Manhattan / LLM (" + lines + " lines); saving to file failed: " + e.getMessage());
+            ExportQueue.chat("Exporting " + p.presetName() + " failed: " + e.getMessage());
         }
-    }
-
-    private static void chat(String msg) {
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(msg));
     }
 }

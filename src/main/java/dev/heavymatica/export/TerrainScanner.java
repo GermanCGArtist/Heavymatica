@@ -1,45 +1,67 @@
 package dev.heavymatica.export;
 
+import dev.heavymatica.HeavymaticaMod;
 import dev.heavymatica.core.Box3i;
 import dev.heavymatica.core.HeavymaticRegion;
 import dev.heavymatica.manhattan.ManhattanBridge;
 import dev.heavymatica.place.HeavymaticPlacement;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.material.FluidState;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
- * Background terrain scan of placements: at most {@link #BUDGET} cells per client tick in total, only loaded chunks
- * (cells in unloaded chunks count as unscanned). One scan per placement; starting again restarts it. Client thread only.
+ * Multi-threaded chunk-section terrain scan of placements.
  *
- * Overlapping boxes of one region are not deduplicated (each box is scanned on its own); array copies never overlap.
- * Edge falling blocks on a face shared by two adjacent boxes of the same region are counted too (cheap, slightly
- * pessimistic).
+ * <p>On the client thread, snapshots the loaded {@link LevelChunkSection} arrays for the chunks intersecting the
+ * placement's boxes, then scans them across a bounded worker pool skipping air-only sections in O(1). Results are
+ * delivered on the client thread via {@code Minecraft.getInstance().execute}.
  */
 public final class TerrainScanner {
-    public static final int BUDGET = 20000;
+    private static final int WORKER_THREADS = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() - 1));
+    private static final AtomicInteger THREAD_NUM = new AtomicInteger(1);
+    private static final ExecutorService POOL = Executors.newFixedThreadPool(WORKER_THREADS, r -> {
+        Thread t = new Thread(r, "heavymatica-scan-" + THREAD_NUM.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+    });
 
-    private static final Map<UUID, Scan> SCANS = new LinkedHashMap<>();
+    private static final Map<UUID, Scan> SCANS = new ConcurrentHashMap<>();
 
     private TerrainScanner() {}
 
     /** Starts (or restarts) the scan of a placement; {@code onDone} gets one RegionScan per region, in spec order. */
     public static void start(HeavymaticPlacement p, Consumer<List<RegionScan>> onDone) {
-        SCANS.put(p.id(), new Scan(p, onDone));
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc.level;
+        if (level == null) return;
+
+        Scan prev = SCANS.remove(p.id());
+        if (prev != null) prev.cancel();
+
+        Scan scan = new Scan(p, level, mc, onDone);
+        SCANS.put(p.id(), scan);
+        scan.launch(mc);
     }
 
     public static boolean isScanning(HeavymaticPlacement p) {
@@ -53,119 +75,166 @@ public final class TerrainScanner {
     }
 
     public static void cancelAll() {
+        for (Scan s : SCANS.values()) s.cancel();
         SCANS.clear();
     }
 
-    /** Runs one tick's worth of scanning; call on END_CLIENT_TICK. */
+    /** Kept for lifecycle compatibility; worker threads post results directly to the client thread. */
     public static void tick() {
-        if (SCANS.isEmpty()) return;
-        ClientLevel level = Minecraft.getInstance().level;
-        if (level == null) {
-            SCANS.clear();
-            return;
-        }
-        int budget = BUDGET;
-        List<UUID> finished = new ArrayList<>();
-        for (Map.Entry<UUID, Scan> e : new ArrayList<>(SCANS.entrySet())) {
-            if (budget <= 0) break;
-            Scan s = e.getValue();
-            budget -= s.run(level, budget);
-            if (s.finished()) finished.add(e.getKey());
-        }
-        for (UUID id : finished) {
-            Scan s = SCANS.remove(id);
-            if (s == null) continue;
-            try {
-                s.onDone.accept(s.result());
-            } catch (RuntimeException ex) {
-                dev.heavymatica.HeavymaticaMod.LOGGER.warn("export callback failed", ex);
-            }
+        if (!SCANS.isEmpty() && Minecraft.getInstance().level == null) {
+            cancelAll();
         }
     }
 
-    // ---- one scan ----
-    private static final class Scan {
-        final Consumer<List<RegionScan>> onDone;
-        final List<RegionState> regions = new ArrayList<>();
-        final long totalInside;
-        int current;
+    // ---- chunk snapshot ----
 
-        Scan(HeavymaticPlacement p, Consumer<List<RegionScan>> onDone) {
+    private record LevelSnapshot(
+            int minY,
+            int maxY,
+            int minSectionY,
+            int sectionCount,
+            Map<Long, LevelChunkSection[]> chunks) {
+
+        LevelChunkSection section(int cx, int sy, int cz) {
+            int idx = sy - minSectionY;
+            if (idx < 0 || idx >= sectionCount) return null;
+            LevelChunkSection[] secs = chunks.get(chunkKey(cx, cz));
+            return secs == null || idx >= secs.length ? null : secs[idx];
+        }
+
+        boolean hasChunk(int cx, int cz) {
+            return chunks.containsKey(chunkKey(cx, cz));
+        }
+    }
+
+    private static long chunkKey(int cx, int cz) {
+        return ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
+    }
+
+    private static LevelSnapshot snapshot(ClientLevel level, Minecraft mc, List<List<Box3i>> allRegionBoxes) {
+        int minY = level.getMinY();
+        int maxY = level.getMaxY();
+        int minSectionY = level.getMinSectionY();
+        int sectionCount = level.getSectionsCount();
+
+        int centerCx = mc.player != null ? mc.player.chunkPosition().x() : 0;
+        int centerCz = mc.player != null ? mc.player.chunkPosition().z() : 0;
+        int range = Math.max(32, mc.options.getEffectiveRenderDistance() + 4);
+        int clampMinCx = centerCx - range, clampMaxCx = centerCx + range;
+        int clampMinCz = centerCz - range, clampMaxCz = centerCz + range;
+
+        Map<Long, LevelChunkSection[]> chunks = new HashMap<>();
+        for (List<Box3i> boxes : allRegionBoxes) {
+            for (Box3i b : boxes) {
+                int cMinX = Math.max(clampMinCx, (b.minX() - 1) >> 4);
+                int cMaxX = Math.min(clampMaxCx, (b.maxX() + 1) >> 4);
+                int cMinZ = Math.max(clampMinCz, (b.minZ() - 1) >> 4);
+                int cMaxZ = Math.min(clampMaxCz, (b.maxZ() + 1) >> 4);
+                for (int cz = cMinZ; cz <= cMaxZ; cz++) {
+                    for (int cx = cMinX; cx <= cMaxX; cx++) {
+                        long key = chunkKey(cx, cz);
+                        if (chunks.containsKey(key)) continue;
+                        if (!level.hasChunk(cx, cz)) continue;
+                        LevelChunk chunk = level.getChunk(cx, cz);
+                        chunks.put(key, chunk.getSections());
+                    }
+                }
+            }
+        }
+        return new LevelSnapshot(minY, maxY, minSectionY, sectionCount, chunks);
+    }
+
+    // ---- one scan ----
+
+    private static final class Scan {
+        final UUID id;
+        final Consumer<List<RegionScan>> onDone;
+        final LevelSnapshot snap;
+        final List<RegionTask> regions = new ArrayList<>();
+        final long totalInside;
+        final AtomicLong insideVisited = new AtomicLong();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        Scan(HeavymaticPlacement p, ClientLevel level, Minecraft mc, Consumer<List<RegionScan>> onDone) {
+            this.id = p.id();
             this.onDone = onDone;
+
             List<ManhattanBridge.NamedBoxes> protectedAreas;
             try {
                 protectedAreas = ManhattanBridge.protectedAreas();
             } catch (RuntimeException ex) {
                 protectedAreas = List.of();
             }
+
+            List<HeavymaticRegion> specRegions = p.spec().regions();
+            List<List<Box3i>> allBoxes = new ArrayList<>(specRegions.size());
             long total = 0;
-            for (HeavymaticRegion r : p.spec().regions()) {
-                RegionState rs = new RegionState(r.name(), p.worldBoxes(r.name()), protectedAreas);
-                regions.add(rs);
-                total += rs.total;
+            for (HeavymaticRegion r : specRegions) {
+                List<Box3i> boxes = p.worldBoxes(r.name());
+                allBoxes.add(boxes);
+                long vol = 0;
+                for (Box3i b : boxes) vol += b.volume();
+                total += vol;
+                regions.add(new RegionTask(r.name(), boxes, protectedAreas, insideVisited, cancelled));
             }
             this.totalInside = total;
+            this.snap = snapshot(level, mc, allBoxes);
+        }
+
+        void cancel() {
+            cancelled.set(true);
         }
 
         float progress() {
             if (totalInside <= 0) return 0f;
-            long done = 0;
-            for (RegionState r : regions) done += r.insideVisited;
-            return Math.min(0.99f, (float) done / totalInside);
+            return Math.min(0.99f, (float) insideVisited.get() / totalInside);
         }
 
-        boolean finished() {
-            return current >= regions.size();
-        }
-
-        /** Scans up to {@code budget} cells, returns the number used. */
-        int run(ClientLevel level, int budget) {
-            int used = 0;
-            while (used < budget && current < regions.size()) {
-                RegionState r = regions.get(current);
-                used += r.run(level, budget - used);
-                if (r.done()) current++;
+        void launch(Minecraft mc) {
+            List<CompletableFuture<RegionScan>> futures = new ArrayList<>(regions.size());
+            for (RegionTask rt : regions) {
+                futures.add(CompletableFuture.supplyAsync(() -> rt.run(snap), POOL));
             }
-            return used;
-        }
-
-        List<RegionScan> result() {
-            List<RegionScan> out = new ArrayList<>();
-            for (RegionState r : regions) out.add(r.toScan());
-            return out;
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).whenComplete((v, err) -> {
+                if (cancelled.get()) return;
+                List<RegionScan> results = new ArrayList<>(futures.size());
+                if (err == null) {
+                    for (CompletableFuture<RegionScan> f : futures) results.add(f.join());
+                } else {
+                    HeavymaticaMod.LOGGER.warn("terrain scan failed", err);
+                }
+                mc.execute(() -> {
+                    if (cancelled.get()) return;
+                    if (SCANS.get(id) == this) SCANS.remove(id);
+                    if (err == null) {
+                        try {
+                            onDone.accept(results);
+                        } catch (RuntimeException ex) {
+                            HeavymaticaMod.LOGGER.warn("export callback failed", ex);
+                        }
+                    }
+                });
+            });
         }
     }
 
-    private static final class RegionState {
+    private static final class RegionTask {
         final String name;
         final List<Box3i> boxes;
-        final long total;
         final List<String> overlaps = new ArrayList<>();
-        final BoxCursor inside;
-        final BoxCursor shell;
-        final BoxCursor top;
-        long insideVisited, scanned, water, lava, air, falling, lavaAdjacent;
+        final AtomicLong insideVisited;
+        final AtomicBoolean cancelled;
+
+        long total, scanned, water, lava, air, falling, lavaAdjacent;
         final Map<Block, long[]> counts = new HashMap<>();
-        int phase; // 0 inside, 1 shell, 2 top, 3 done
 
-        int cacheCx = Integer.MIN_VALUE, cacheCz = Integer.MIN_VALUE;
-        boolean cacheLoaded;
-
-        RegionState(String name, List<Box3i> boxes, List<ManhattanBridge.NamedBoxes> protectedAreas) {
+        RegionTask(String name, List<Box3i> boxes, List<ManhattanBridge.NamedBoxes> protectedAreas,
+                   AtomicLong insideVisited, AtomicBoolean cancelled) {
             this.name = name;
             this.boxes = boxes;
-            long t = 0;
-            List<Box3i> shells = new ArrayList<>();
-            List<Box3i> tops = new ArrayList<>();
-            for (Box3i b : boxes) {
-                t += b.volume();
-                shells.addAll(BoxCursor.shellWithoutTop(b));
-                tops.add(BoxCursor.above(b));
-            }
-            this.total = t;
-            this.inside = new BoxCursor(boxes);
-            this.shell = new BoxCursor(shells);
-            this.top = new BoxCursor(tops);
+            this.insideVisited = insideVisited;
+            this.cancelled = cancelled;
+            for (Box3i b : boxes) this.total += b.volume();
             for (ManhattanBridge.NamedBoxes pa : protectedAreas) {
                 if (intersectsAny(pa.boxes())) overlaps.add(pa.name());
             }
@@ -176,74 +245,24 @@ public final class TerrainScanner {
             return false;
         }
 
-        boolean done() {
-            return phase >= 3;
-        }
-
-        /** Skips shell cells that lie in another box of the same region (only checked for up to 64 boxes). */
         private boolean insideRegion(int x, int y, int z) {
             if (boxes.size() > 64) return false;
             for (Box3i b : boxes) if (b.contains(x, y, z)) return true;
             return false;
         }
 
-        private boolean loaded(ClientLevel level, int x, int y, int z) {
-            if (level.isOutsideBuildHeight(y)) return false;
-            int cx = x >> 4, cz = z >> 4;
-            if (cx != cacheCx || cz != cacheCz) {
-                cacheCx = cx;
-                cacheCz = cz;
-                cacheLoaded = level.hasChunk(cx, cz);
-            }
-            return cacheLoaded;
-        }
-
-        int run(ClientLevel level, int budget) {
-            int used = 0;
-            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-            while (used < budget && phase < 3) {
-                int left = budget - used;
-                switch (phase) {
-                    case 0 -> used += inside.advance(left, (x, y, z) -> {
-                        insideVisited++;
-                        if (!loaded(level, x, y, z)) return;
-                        scanned++;
-                        BlockState st = level.getBlockState(pos.set(x, y, z));
-                        classify(st);
-                        if (st.getBlock() instanceof FallingBlock && BoxCursor.onBoundary(inside.current(), x, y, z)) falling++;
-                    });
-                    case 1 -> used += shell.advance(left, (x, y, z) -> {
-                        if (!loaded(level, x, y, z) || insideRegion(x, y, z)) return;
-                        if (level.getBlockState(pos.set(x, y, z)).getFluidState().is(FluidTags.LAVA)) lavaAdjacent++;
-                    });
-                    default -> used += top.advance(left, (x, y, z) -> {
-                        if (!loaded(level, x, y, z) || insideRegion(x, y, z)) return;
-                        BlockState st = level.getBlockState(pos.set(x, y, z));
-                        if (st.getFluidState().is(FluidTags.LAVA)) lavaAdjacent++;
-                        if (st.getBlock() instanceof FallingBlock) falling++;
-                    });
+        RegionScan run(LevelSnapshot snap) {
+            for (Box3i b : boxes) {
+                if (cancelled.get()) break;
+                scanInsideBox(snap, b);
+                for (Box3i sb : BoxCursor.shellWithoutTop(b)) {
+                    if (cancelled.get()) break;
+                    scanEdgeBox(snap, sb, false);
                 }
-                if (phase == 0 && inside.done()) phase = 1;
-                else if (phase == 1 && shell.done()) phase = 2;
-                else if (phase == 2 && top.done()) phase = 3;
+                if (!cancelled.get()) {
+                    scanEdgeBox(snap, BoxCursor.above(b), true);
+                }
             }
-            return used;
-        }
-
-        private void classify(BlockState st) {
-            if (st.isAir()) {
-                air++;
-                return;
-            }
-            counts.computeIfAbsent(st.getBlock(), b -> new long[1])[0]++;
-            FluidState fs = st.getFluidState();
-            if (!fs.isEmpty()) {
-                if (fs.is(FluidTags.WATER)) water++;
-                else if (fs.is(FluidTags.LAVA)) lava++;
-            }
-        }
-
-        RegionScan toScan() {
             Map<String, Long> byId = new HashMap<>();
             for (Map.Entry<Block, long[]> e : counts.entrySet()) {
                 String id = BuiltInRegistries.BLOCK.getKey(e.getKey()).toString();
@@ -251,6 +270,120 @@ public final class TerrainScanner {
                 byId.merge(id, e.getValue()[0], Long::sum);
             }
             return new RegionScan(name, total, scanned, byId, water, lava, air, falling, lavaAdjacent, overlaps);
+        }
+
+        private void scanInsideBox(LevelSnapshot snap, Box3i b) {
+            int cMinX = b.minX() >> 4, cMaxX = b.maxX() >> 4;
+            int cMinZ = b.minZ() >> 4, cMaxZ = b.maxZ() >> 4;
+            int sMinY = Math.max(snap.minSectionY, Math.max(b.minY(), snap.minY) >> 4);
+            int sMaxY = Math.min(snap.minSectionY + snap.sectionCount - 1, Math.min(b.maxY(), snap.maxY) >> 4);
+
+            for (int cz = cMinZ; cz <= cMaxZ; cz++) {
+                int z0 = Math.max(b.minZ(), cz << 4) - (cz << 4);
+                int z1 = Math.min(b.maxZ(), (cz << 4) + 15) - (cz << 4);
+                for (int cx = cMinX; cx <= cMaxX; cx++) {
+                    if (cancelled.get()) return;
+                    int x0 = Math.max(b.minX(), cx << 4) - (cx << 4);
+                    int x1 = Math.min(b.maxX(), (cx << 4) + 15) - (cx << 4);
+                    long colArea = (long) (x1 - x0 + 1) * (z1 - z0 + 1);
+
+                    if (!snap.hasChunk(cx, cz)) {
+                        insideVisited.addAndGet(colArea * (b.maxY() - b.minY() + 1L));
+                        continue;
+                    }
+
+                    // account for any part of the box outside build height as visited (unscanned)
+                    int validYMin = Math.max(b.minY(), snap.minY);
+                    int validYMax = Math.min(b.maxY(), snap.maxY);
+                    int validH = validYMax >= validYMin ? (validYMax - validYMin + 1) : 0;
+                    long outOfBoundsH = (b.maxY() - b.minY() + 1L) - validH;
+                    if (outOfBoundsH > 0) insideVisited.addAndGet(colArea * outOfBoundsH);
+                    if (validH == 0) continue;
+
+                    for (int sy = sMinY; sy <= sMaxY; sy++) {
+                        int y0 = Math.max(validYMin, sy << 4) - (sy << 4);
+                        int y1 = Math.min(validYMax, (sy << 4) + 15) - (sy << 4);
+                        long cellCount = colArea * (y1 - y0 + 1);
+                        LevelChunkSection sec = snap.section(cx, sy, cz);
+                        if (sec == null || sec.hasOnlyAir()) {
+                            scanned += cellCount;
+                            air += cellCount;
+                            insideVisited.addAndGet(cellCount);
+                            continue;
+                        }
+                        int baseWx = cx << 4, baseWy = sy << 4, baseWz = cz << 4;
+                        for (int ly = y0; ly <= y1; ly++) {
+                            int wy = baseWy + ly;
+                            boolean boundaryY = wy == b.minY() || wy == b.maxY();
+                            for (int lz = z0; lz <= z1; lz++) {
+                                int wz = baseWz + lz;
+                                boolean boundaryYZ = boundaryY || wz == b.minZ() || wz == b.maxZ();
+                                for (int lx = x0; lx <= x1; lx++) {
+                                    BlockState st = sec.getBlockState(lx, ly, lz);
+                                    if (st.isAir()) {
+                                        air++;
+                                    } else {
+                                        counts.computeIfAbsent(st.getBlock(), k -> new long[1])[0]++;
+                                        FluidState fs = st.getFluidState();
+                                        if (!fs.isEmpty()) {
+                                            if (fs.is(FluidTags.WATER)) water++;
+                                            else if (fs.is(FluidTags.LAVA)) lava++;
+                                        }
+                                        if (st.getBlock() instanceof FallingBlock
+                                                && (boundaryYZ || (baseWx + lx) == b.minX() || (baseWx + lx) == b.maxX())) {
+                                            falling++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        scanned += cellCount;
+                        insideVisited.addAndGet(cellCount);
+                    }
+                }
+            }
+        }
+
+        private void scanEdgeBox(LevelSnapshot snap, Box3i b, boolean checkFalling) {
+            int validYMin = Math.max(b.minY(), snap.minY);
+            int validYMax = Math.min(b.maxY(), snap.maxY);
+            if (validYMax < validYMin) return;
+
+            int cMinX = b.minX() >> 4, cMaxX = b.maxX() >> 4;
+            int cMinZ = b.minZ() >> 4, cMaxZ = b.maxZ() >> 4;
+            int sMinY = Math.max(snap.minSectionY, validYMin >> 4);
+            int sMaxY = Math.min(snap.minSectionY + snap.sectionCount - 1, validYMax >> 4);
+
+            for (int cz = cMinZ; cz <= cMaxZ; cz++) {
+                int z0 = Math.max(b.minZ(), cz << 4) - (cz << 4);
+                int z1 = Math.min(b.maxZ(), (cz << 4) + 15) - (cz << 4);
+                for (int cx = cMinX; cx <= cMaxX; cx++) {
+                    if (cancelled.get() || !snap.hasChunk(cx, cz)) continue;
+                    int x0 = Math.max(b.minX(), cx << 4) - (cx << 4);
+                    int x1 = Math.min(b.maxX(), (cx << 4) + 15) - (cx << 4);
+                    for (int sy = sMinY; sy <= sMaxY; sy++) {
+                        LevelChunkSection sec = snap.section(cx, sy, cz);
+                        if (sec == null || sec.hasOnlyAir()) continue;
+                        int y0 = Math.max(validYMin, sy << 4) - (sy << 4);
+                        int y1 = Math.min(validYMax, (sy << 4) + 15) - (sy << 4);
+                        int baseWx = cx << 4, baseWy = sy << 4, baseWz = cz << 4;
+                        for (int ly = y0; ly <= y1; ly++) {
+                            int wy = baseWy + ly;
+                            for (int lz = z0; lz <= z1; lz++) {
+                                int wz = baseWz + lz;
+                                for (int lx = x0; lx <= x1; lx++) {
+                                    int wx = baseWx + lx;
+                                    if (insideRegion(wx, wy, wz)) continue;
+                                    BlockState st = sec.getBlockState(lx, ly, lz);
+                                    if (st.isAir()) continue;
+                                    if (st.getFluidState().is(FluidTags.LAVA)) lavaAdjacent++;
+                                    if (checkFalling && st.getBlock() instanceof FallingBlock) falling++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

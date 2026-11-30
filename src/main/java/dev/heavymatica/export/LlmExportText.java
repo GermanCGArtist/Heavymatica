@@ -21,6 +21,17 @@ public final class LlmExportText {
 
     /** @param scans one per region, matched by region name (a region without a scan gets "not scanned"). */
     public static String build(HeavymaticPlacement p, List<RegionScan> scans) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            writeTo(p, scans, sb);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return sb.toString();
+    }
+
+    /** Streams the export text for one placement directly to {@code out} without buffering the whole result. */
+    public static void writeTo(HeavymaticPlacement p, List<RegionScan> scans, Appendable out) throws java.io.IOException {
         List<HeavymaticRegion> regions = p.spec().regions();
         Box3i wb = p.worldBounds();
         long volume = 0;
@@ -31,51 +42,49 @@ public final class LlmExportText {
                 boxes++;
             }
         }
-        StringBuilder sb = new StringBuilder();
-        sb.append("// Heavymatic ").append(p.presetName()).append(": ")
-                .append(regions.size()).append(regions.size() == 1 ? " region, " : " regions, ")
-                .append(boxes).append(boxes == 1 ? " box, " : " boxes, ")
-                .append("world bounds (").append(wb.minX()).append(", ").append(wb.minY()).append(", ").append(wb.minZ())
-                .append(")-(").append(wb.maxX()).append(", ").append(wb.maxY()).append(", ").append(wb.maxZ())
-                .append("), volume ").append(volume).append('\n');
-        sb.append("// Terrain was scanned in loaded chunks only; unscanned cells are not in the counts.\n");
-        sb.append("// The area_box and call lines below are a Manhattan script; everything starting with // is a comment.\n");
+        out.append("// Heavymatic ").append(p.presetName()).append(": ")
+                .append(Integer.toString(regions.size())).append(regions.size() == 1 ? " region, " : " regions, ")
+                .append(Integer.toString(boxes)).append(boxes == 1 ? " box, " : " boxes, ")
+                .append("world bounds (").append(Integer.toString(wb.minX())).append(", ").append(Integer.toString(wb.minY())).append(", ").append(Integer.toString(wb.minZ()))
+                .append(")-(").append(Integer.toString(wb.maxX())).append(", ").append(Integer.toString(wb.maxY())).append(", ").append(Integer.toString(wb.maxZ()))
+                .append("), volume ").append(Long.toString(volume)).append('\n');
+        out.append("// Terrain was scanned in loaded chunks only; unscanned cells are not in the counts.\n");
+        out.append("// The area_box and call lines below are a Manhattan script; everything starting with // is a comment.\n");
 
         List<HeavymaticRegion> ordered = new ArrayList<>(regions);
         ordered.sort(Comparator.comparingInt(r -> r.role() == dev.heavymatica.core.RegionRole.STAIRS ? 0 : 1));   // the shaft before the dig
         for (HeavymaticRegion r : ordered) {
             String area = p.manhattanAreaName(r);
             List<Box3i> wbx = p.worldBoxes(r.name());
-            sb.append("// ---\n");
-            sb.append("// Region ").append(r.name()).append(" (role ").append(r.role().name())
-                    .append(", ").append(wbx.size()).append(wbx.size() == 1 ? " box" : " boxes")
+            out.append("// ---\n");
+            out.append("// Region ").append(r.name()).append(" (role ").append(r.role().name())
+                    .append(", ").append(Integer.toString(wbx.size())).append(wbx.size() == 1 ? " box" : " boxes")
                     .append(", Manhattan area \"").append(area).append("\")\n");
             RegionScan s = find(scans, r.name());
             if (s == null) {
-                sb.append("// terrain: not scanned\n");
+                out.append("// terrain: not scanned\n");
             } else {
-                appendScan(sb, s);
+                appendScan(out, s);
             }
-            sb.append(ManhattanScript.areaLines(r.role(), area, wbx));
-            sb.append(ManhattanScript.roleCall(r.role(), area));
+            out.append(ManhattanScript.areaLines(r.role(), area, wbx));
+            out.append(ManhattanScript.roleCall(r.role(), area));
         }
-        return sb.toString();
     }
 
-    private static void appendScan(StringBuilder sb, RegionScan s) {
-        sb.append("// water: ").append(s.water()).append(", lava: ").append(s.lava()).append(", air: ").append(s.air())
+    private static void appendScan(Appendable out, RegionScan s) throws java.io.IOException {
+        out.append("// water: ").append(Long.toString(s.water())).append(", lava: ").append(Long.toString(s.lava())).append(", air: ").append(Long.toString(s.air()))
                 .append(", top blocks: ").append(topBlocks(s.blockCounts()))
-                .append("; ").append(s.percentUnscanned()).append("% unscanned (")
-                .append(s.scannedCells()).append(" of ").append(s.totalCells()).append(" cells)\n");
+                .append("; ").append(Integer.toString(s.percentUnscanned())).append("% unscanned (")
+                .append(Long.toString(s.scannedCells())).append(" of ").append(Long.toString(s.totalCells())).append(" cells)\n");
         if (s.fallingEdge() > 0) {
-            sb.append("// ").append(s.fallingEdge()).append(s.fallingEdge() == 1 ? " falling block" : " falling blocks")
+            out.append("// ").append(Long.toString(s.fallingEdge())).append(s.fallingEdge() == 1 ? " falling block" : " falling blocks")
                     .append(" at the edges (sand, gravel... may collapse into the area)\n");
         }
         if (s.lavaAdjacent() > 0) {
-            sb.append("// lava next to the region: ").append(s.lavaAdjacent()).append(" cells (may flow in)\n");
+            out.append("// lava next to the region: ").append(Long.toString(s.lavaAdjacent())).append(" cells (may flow in)\n");
         }
         for (String name : s.overlapsProtected()) {
-            sb.append("// overlaps protected area '").append(name).append("'\n");
+            out.append("// overlaps protected area '").append(name).append("'\n");
         }
     }
 
@@ -104,6 +113,11 @@ public final class LlmExportText {
     }
 
     public static int lineCount(String text) {
-        return text.isEmpty() ? 0 : text.split("\n", -1).length - (text.endsWith("\n") ? 1 : 0);
+        if (text.isEmpty()) return 0;
+        int lines = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') lines++;
+        }
+        return text.endsWith("\n") ? lines : lines + 1;
     }
 }
