@@ -13,12 +13,17 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /** Draws the boxes of visible regions (cutaway ON or WIREFRAME) the way Manhattan draws its selection. */
 public final class WireframeRenderer {
     private static final double MAX_DIST = 160.0;
 
+    private record Key(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, int argb) {}
     private record Entry(AABB aabb, GizmoStyle style, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {}
 
     private static volatile boolean stale = true;
@@ -40,12 +45,16 @@ public final class WireframeRenderer {
     private static void rebuild() {
         stale = false;
         List<Entry> list = new ArrayList<>();
+        Set<Key> seen = new HashSet<>();
+        Map<Integer, GizmoStyle> styles = new HashMap<>();
         for (HeavymaticPlacement p : PlacementStore.renderables()) {
             if (!p.enabled() || p.cutaway() == CutawayMode.OFF) continue;
             for (HeavymaticRegion r : p.spec().regions()) {
                 if (!p.isRegionVisible(r.name())) continue;
-                GizmoStyle style = GizmoStyle.stroke(colorOf(r), 2.0f);
+                int argb = colorOf(r);
+                GizmoStyle style = styles.computeIfAbsent(argb, c -> GizmoStyle.stroke(c, 2.0f));
                 for (Box3i b : p.worldBoxes(r.name())) {
+                    if (!seen.add(new Key(b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ(), argb))) continue;
                     list.add(new Entry(new AABB(b.minX(), b.minY(), b.minZ(), b.maxX() + 1, b.maxY() + 1, b.maxZ() + 1).inflate(0.002),
                             style, b.minX(), b.minY(), b.minZ(), b.maxX() + 1, b.maxY() + 1, b.maxZ() + 1));
                 }

@@ -95,10 +95,21 @@ public final class HeavymaticObjectType implements SceneObjectType {
         return Box.ofSize(sizeOf(data));
     }
 
+    private static final double MAX_OUTLINE_DIST_SQ = 160.0 * 160.0;
+
     @Override
     public void renderOutline(JsonObject data, Transform world, OverlayDrawer d, boolean selected) {
         // The base placement draws its own wireframes via WireframeRenderer; array copies have no PlacementStore entry
         // so we draw every visible region box at the copy's world transform.
+        var player = net.minecraft.client.Minecraft.getInstance().player;
+        if (!selected && player != null) {
+            Box wb0 = bounds(data).transformed(world);
+            double px = player.getX(), py = player.getY(), pz = player.getZ();
+            double dx = px < wb0.min().x() ? wb0.min().x() - px : Math.max(0, px - wb0.maxExclusive().x());
+            double dy = py < wb0.min().y() ? wb0.min().y() - py : Math.max(0, py - wb0.maxExclusive().y());
+            double dz = pz < wb0.min().z() ? wb0.min().z() - pz : Math.max(0, pz - wb0.maxExclusive().z());
+            if (dx * dx + dy * dy + dz * dz > MAX_OUTLINE_DIST_SQ) return;
+        }
         var found = placementOf(data);
         if (found.isPresent()) {
             HeavymaticPlacement p = found.get();

@@ -15,6 +15,7 @@ import net.minecraft.gizmos.GizmoStyle;
 import net.minecraft.gizmos.Gizmos;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
@@ -22,8 +23,10 @@ import net.minecraft.world.phys.AABB;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -152,10 +155,12 @@ public final class HazardHighlighter {
     }
 
     private static int scan(ClientLevel level, Scan s, int budget) {
-        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
-        int cachedCx = Integer.MIN_VALUE, cachedCz = Integer.MIN_VALUE;
+        int cachedCx = Integer.MIN_VALUE, cachedCz = Integer.MIN_VALUE, cachedSy = Integer.MIN_VALUE;
         LevelChunk chunk = null;
-        int minY = level.getMinY(), maxY = level.getMaxY();   // maxY exclusive in 26.x? clamp below defensively
+        LevelChunkSection sec = null;
+        boolean secAir = true;
+        int minY = level.getMinY(), maxY = level.getMaxY();
+        int minSectionY = level.getMinSectionY();
         while (budget > 0 && s.boxIdx < s.boxes.length) {
             Box3i b = s.boxes[s.boxIdx];
             long sx = b.sizeX(), sz = b.sizeZ();
@@ -168,24 +173,31 @@ public final class HazardHighlighter {
                 int z = b.minZ() + (int) (rem / sx);
                 int x = b.minX() + (int) (rem % sx);
                 if (y < minY || y >= maxY) continue;
-                int cx = x >> 4, cz = z >> 4;
+                int cx = x >> 4, cz = z >> 4, sy = y >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
-                    cachedCx = cx; cachedCz = cz;
+                    cachedCx = cx; cachedCz = cz; cachedSy = Integer.MIN_VALUE;
                     chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
                 }
                 if (chunk == null) continue;
-                mp.set(x, y, z);
-                FluidState fs = chunk.getFluidState(mp);
+                if (sy != cachedSy) {
+                    cachedSy = sy;
+                    int idx = sy - minSectionY;
+                    LevelChunkSection[] secs = chunk.getSections();
+                    sec = idx >= 0 && idx < secs.length ? secs[idx] : null;
+                    secAir = sec == null || sec.hasOnlyAir();
+                }
+                if (secAir) continue;
+                FluidState fs = sec.getFluidState(x & 15, y & 15, z & 15);
                 if (fs.isEmpty()) continue;
                 if (fs.is(FluidTags.WATER)) {
                     if (s.waterN < MAX_STORED) {
                         if (s.waterN == s.water.length) s.water = Arrays.copyOf(s.water, s.waterN * 2);
-                        s.water[s.waterN++] = mp.asLong();
+                        s.water[s.waterN++] = BlockPos.asLong(x, y, z);
                     }
                 } else if (fs.is(FluidTags.LAVA)) {
                     if (s.lavaN < MAX_STORED) {
                         if (s.lavaN == s.lava.length) s.lava = Arrays.copyOf(s.lava, s.lavaN * 2);
-                        s.lava[s.lavaN++] = mp.asLong();
+                        s.lava[s.lavaN++] = BlockPos.asLong(x, y, z);
                     }
                 }
             }
@@ -212,15 +224,17 @@ public final class HazardHighlighter {
             drawIsLava = new boolean[0];
             return;
         }
-        // (distance, kind, pos) for all; keep the nearest MAX_DRAWN
+        // (distance, kind, pos) for all; deduplicate overlapping placements and keep the nearest MAX_DRAWN
         long[] pos = new long[total];
         double[] dist = new double[total];
         boolean[] lava = new boolean[total];
+        Set<Long> seen = new HashSet<>(Math.min(total, 16384));
         int n = 0;
         for (Scan s : SCANS.values()) {
             for (int pass = 0; pass < 2; pass++) {
                 long[] arr = pass == 0 ? s.shownWater : s.shownLava;
                 for (long l : arr) {
+                    if (!seen.add(l)) continue;
                     double dx = BlockPos.getX(l) + 0.5 - px, dy = BlockPos.getY(l) + 0.5 - py, dz = BlockPos.getZ(l) + 0.5 - pz;
                     pos[n] = l; dist[n] = dx * dx + dy * dy + dz * dz; lava[n] = pass == 1; n++;
                 }

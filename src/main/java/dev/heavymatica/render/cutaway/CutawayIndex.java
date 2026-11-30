@@ -10,20 +10,28 @@ import java.util.HashSet;
  * Immutable section index of cut boxes. No Minecraft imports; section keys use the same bit layout as
  * {@code SectionPos.asLong} (x: 22 bits at shift 42, z: 22 bits at shift 20, y: 20 bits at shift 0).
  * Safe to read from any thread (never mutated after construction).
+ *
+ * <p>Sections fully covered by a single box or containing more than {@link #BITSET_THRESHOLD} boxes are baked into an
+ * O(1) state (a full-section sentinel or a 4096-bit {@code long[64]} mask) so overlapping heavymatics do not slow
+ * down chunk meshing.
  */
 public final class CutawayIndex {
-    public static final CutawayIndex EMPTY = new CutawayIndex(new long[0], new int[0][], false, 0, 0, 0, 0, 0, 0);
+    public static final CutawayIndex EMPTY = new CutawayIndex(new long[0], new int[0][], new long[0][], false, 0, 0, 0, 0, 0, 0);
+    private static final int BITSET_THRESHOLD = 2;
+    private static final long[] FULL_SECTION = new long[0];
 
     private final long[] keys;        // open-addressing table, length power of two (or empty)
     private final int[][] boxes;      // parallel to keys: flat {minX,minY,minZ,maxX,maxY,maxZ,...}; null = free slot
+    private final long[][] bitsets;   // parallel to keys: null = use boxes, FULL_SECTION = all 4096 cut, else long[64]
     private final boolean nonEmpty;
     private final int bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ;   // bounds of all boxes (fast reject)
     private volatile long[] sectionKeysCache;
 
-    private CutawayIndex(long[] keys, int[][] boxes, boolean nonEmpty, int bMinX, int bMinY, int bMinZ,
+    private CutawayIndex(long[] keys, int[][] boxes, long[][] bitsets, boolean nonEmpty, int bMinX, int bMinY, int bMinZ,
                          int bMaxX, int bMaxY, int bMaxZ) {
         this.keys = keys;
         this.boxes = boxes;
+        this.bitsets = bitsets;
         this.nonEmpty = nonEmpty;
         this.bMinX = bMinX; this.bMinY = bMinY; this.bMinZ = bMinZ;
         this.bMaxX = bMaxX; this.bMaxY = bMaxY; this.bMaxZ = bMaxZ;
@@ -63,6 +71,7 @@ public final class CutawayIndex {
         long[] tk = new long[cap];
         int[][] tv = new int[cap][];
         int[] tn = new int[cap];     // ints used per slot
+        boolean[] full = new boolean[cap];
         boolean[] used = new boolean[cap];
         int size = 0;
         int mnX = Integer.MAX_VALUE, mnY = Integer.MAX_VALUE, mnZ = Integer.MAX_VALUE;
@@ -76,18 +85,29 @@ public final class CutawayIndex {
                     long[] nk = new long[ncap];
                     int[][] nv = new int[ncap][];
                     int[] nn = new int[ncap];
+                    boolean[] nfull = new boolean[ncap];
                     boolean[] nu = new boolean[ncap];
                     for (int s = 0; s < cap; s++) {
                         if (!used[s]) continue;
                         int p = slot(tk[s], ncap);
                         while (nu[p]) p = (p + 1) & (ncap - 1);
-                        nk[p] = tk[s]; nv[p] = tv[s]; nn[p] = tn[s]; nu[p] = true;
+                        nk[p] = tk[s]; nv[p] = tv[s]; nn[p] = tn[s]; nfull[p] = full[s]; nu[p] = true;
                     }
-                    tk = nk; tv = nv; tn = nn; used = nu; cap = ncap;
+                    tk = nk; tv = nv; tn = nn; full = nfull; used = nu; cap = ncap;
                 }
                 int p = slot(k, cap);
                 while (used[p] && tk[p] != k) p = (p + 1) & (cap - 1);
                 if (!used[p]) { used[p] = true; tk[p] = k; tv[p] = new int[6]; tn[p] = 0; size++; }
+                if (full[p]) continue;
+                int sx0 = keyX(k) << 4, sy0 = keyY(k) << 4, sz0 = keyZ(k) << 4;
+                if (b.minX() <= sx0 && b.maxX() >= sx0 + 15
+                        && b.minY() <= sy0 && b.maxY() >= sy0 + 15
+                        && b.minZ() <= sz0 && b.maxZ() >= sz0 + 15) {
+                    full[p] = true;
+                    tv[p] = new int[0];
+                    tn[p] = 0;
+                    continue;
+                }
                 if (tn[p] + 6 > tv[p].length) tv[p] = Arrays.copyOf(tv[p], tv[p].length * 2);
                 int[] a = tv[p];
                 int o = tn[p];
@@ -97,8 +117,39 @@ public final class CutawayIndex {
             }
         }
         int[][] vals = new int[cap][];
-        for (int s = 0; s < cap; s++) if (used[s]) vals[s] = Arrays.copyOf(tv[s], tn[s]);
-        return new CutawayIndex(tk, vals, true, mnX, mnY, mnZ, mxX, mxY, mxZ);
+        long[][] bsets = new long[cap][];
+        for (int s = 0; s < cap; s++) {
+            if (!used[s]) continue;
+            if (full[s]) {
+                vals[s] = new int[0];
+                bsets[s] = FULL_SECTION;
+            } else if (tn[s] > BITSET_THRESHOLD * 6) {
+                long[] mask = bakeBitset(tk[s], tv[s], tn[s]);
+                vals[s] = new int[0];
+                bsets[s] = mask;
+            } else {
+                vals[s] = Arrays.copyOf(tv[s], tn[s]);
+            }
+        }
+        return new CutawayIndex(tk, vals, bsets, true, mnX, mnY, mnZ, mxX, mxY, mxZ);
+    }
+
+    private static long[] bakeBitset(long sectionKey, int[] boxes, int len) {
+        int sx0 = keyX(sectionKey) << 4, sy0 = keyY(sectionKey) << 4, sz0 = keyZ(sectionKey) << 4;
+        long[] bits = new long[64];
+        for (int i = 0; i < len; i += 6) {
+            int x0 = Math.max(0, boxes[i] - sx0), x1 = Math.min(15, boxes[i + 3] - sx0);
+            int y0 = Math.max(0, boxes[i + 1] - sy0), y1 = Math.min(15, boxes[i + 4] - sy0);
+            int z0 = Math.max(0, boxes[i + 2] - sz0), z1 = Math.min(15, boxes[i + 5] - sz0);
+            int rowMask = ((1 << (x1 - x0 + 1)) - 1) << x0;
+            for (int y = y0; y <= y1; y++) {
+                int yBase = y << 2;
+                for (int z = z0; z <= z1; z++) {
+                    bits[yBase | (z >> 2)] |= ((long) rowMask) << ((z & 3) << 4);
+                }
+            }
+        }
+        return bits;
     }
 
     private static int slot(long k, int cap) {
@@ -117,6 +168,12 @@ public final class CutawayIndex {
         int[] a;
         while ((a = boxes[p]) != null) {
             if (keys[p] == k) {
+                long[] bs = bitsets[p];
+                if (bs != null) {
+                    if (bs == FULL_SECTION) return true;
+                    int lx = x & 15, ly = y & 15, lz = z & 15;
+                    return (bs[(ly << 2) | (lz >> 2)] & (1L << (((lz & 3) << 4) | lx))) != 0L;
+                }
                 for (int i = 0; i < a.length; i += 6) {
                     if (x >= a[i] && x <= a[i + 3] && y >= a[i + 1] && y <= a[i + 4] && z >= a[i + 2] && z <= a[i + 5]) return true;
                 }
