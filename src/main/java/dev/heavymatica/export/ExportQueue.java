@@ -16,8 +16,8 @@ import java.util.Deque;
  * Client thread only.
  */
 public final class ExportQueue {
-    /** Cap clipboard copies at ~2M chars so huge exports do not exhaust heap or stall GLFW. */
-    public static final int MAX_CLIPBOARD_CHARS = 2_000_000;
+    /** Cap clipboard copies safely below LWJGL's 64 KB MemoryStack used by SDL_SetClipboardText (UTF-8 can be up to 4 bytes/char). */
+    public static final int MAX_CLIPBOARD_CHARS = 32_000;
 
     private record Entry(String label, Runnable start) {}
 
@@ -64,21 +64,38 @@ public final class ExportQueue {
         if (mc.player != null) mc.player.sendSystemMessage(Component.literal(msg));
     }
 
+    /** Copies text to the clipboard without ever crashing on LWJGL MemoryStack overflow. */
+    public static boolean trySetClipboard(String text) {
+        if (text == null || text.length() > MAX_CLIPBOARD_CHARS) return false;
+        try {
+            Minecraft.getInstance().keyboardHandler.setClipboard(text);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /**
      * Streams export text directly to a UTF-8 file, counting lines on the fly and buffering at most
      * {@link #MAX_CLIPBOARD_CHARS} for the clipboard so large exports never OOM.
      */
     public static final class StreamingSink implements Appendable, AutoCloseable {
         private final BufferedWriter writer;
-        private StringBuilder clip = new StringBuilder();
+        private StringBuilder clip;
         private boolean clipboardTooLarge;
         private long lines;
         private boolean lastWasNewline;
         private boolean anyChar;
 
         public StreamingSink(Path file) throws IOException {
+            this(file, true);
+        }
+
+        public StreamingSink(Path file, boolean allowClipboard) throws IOException {
             Files.createDirectories(file.getParent());
             this.writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8);
+            this.clipboardTooLarge = !allowClipboard;
+            this.clip = allowClipboard ? new StringBuilder() : null;
         }
 
         @Override

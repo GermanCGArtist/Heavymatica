@@ -23,6 +23,9 @@ import java.util.Set;
  * and streams one combined text directly to disk (and to clipboard if within size limits). Client thread only.
  */
 public final class FolderExport {
+    /** Split large exports into numbered part files so they stay manageable for an LLM. */
+    public static final int PART_SIZE = 50;
+
     private static Job running;
 
     private FolderExport() {}
@@ -55,25 +58,28 @@ public final class FolderExport {
     }
 
     private static void startJob(String name, List<HeavymaticPlacement> placements, boolean isFolder) {
-        Path file = FabricLoader.getInstance().getConfigDir().resolve("heavymatica").resolve("exports")
-                .resolve(LlmExportText.sanitize(name) + ".txt");
-        ExportQueue.StreamingSink sink;
+        Path dir = FabricLoader.getInstance().getConfigDir().resolve("heavymatica").resolve("exports");
+        String baseName = LlmExportText.sanitize(name);
+        int totalParts = Math.max(1, (placements.size() + PART_SIZE - 1) / PART_SIZE);
+        Job job = new Job(name, placements, dir, baseName, totalParts);
         try {
-            sink = new ExportQueue.StreamingSink(file);
-            writeHeader(name, placements, sink);
+            job.openPart(0);
         } catch (IOException e) {
             HeavymaticaMod.LOGGER.warn("could not open folder export file", e);
             ExportQueue.chat("Exporting " + name + " failed: " + e.getMessage());
             ExportQueue.finishCurrent();
             return;
         }
-        ExportQueue.chat((isFolder ? "Scanning folder " : "Scanning ") + name + " (" + placements.size() + " heavymatics)...");
-        running = new Job(name, placements, file, sink);
+        String partsNote = totalParts > 1 ? ", " + totalParts + " parts" : "";
+        ExportQueue.chat((isFolder ? "Scanning folder " : "Scanning ") + name + " (" + placements.size() + " heavymatics" + partsNote + ")...");
+        running = job;
         running.startNext();
     }
 
-    private static void writeHeader(String folderName, List<HeavymaticPlacement> placements, Appendable out) throws IOException {
-        out.append("// Folder ").append(folderName).append(": ").append(Integer.toString(placements.size()))
+    private static void writeHeader(String folderName, List<HeavymaticPlacement> placements, int part, int totalParts, Appendable out) throws IOException {
+        out.append("// Folder ").append(folderName);
+        if (totalParts > 1) out.append(" (part ").append(Integer.toString(part)).append('/').append(Integer.toString(totalParts)).append(')');
+        out.append(": ").append(Integer.toString(placements.size()))
                 .append(placements.size() == 1 ? " heavymatic" : " heavymatics").append('\n');
         Map<String, List<String>> owners = new LinkedHashMap<>();
         for (HeavymaticPlacement p : placements) {
@@ -112,7 +118,7 @@ public final class FolderExport {
     static void cancel() {
         Job j = running;
         running = null;
-        if (j != null) {
+        if (j != null && j.sink != null) {
             try {
                 j.sink.close();
             } catch (IOException ignored) {
@@ -123,18 +129,45 @@ public final class FolderExport {
     private static final class Job {
         final String folderName;
         final List<HeavymaticPlacement> placements;
-        final Path file;
-        final ExportQueue.StreamingSink sink;
+        final Path dir;
+        final String baseName;
+        final int totalParts;
+        final int partDigits;
+        Path file;
+        ExportQueue.StreamingSink sink;
+        int currentPart = -1;
+        long totalLines;
         int written;
         int next;
         int restarts;
         HeavymaticPlacement current;
 
-        Job(String folderName, List<HeavymaticPlacement> placements, Path file, ExportQueue.StreamingSink sink) {
+        Job(String folderName, List<HeavymaticPlacement> placements, Path dir, String baseName, int totalParts) {
             this.folderName = folderName;
             this.placements = placements;
-            this.file = file;
-            this.sink = sink;
+            this.dir = dir;
+            this.baseName = baseName;
+            this.totalParts = totalParts;
+            this.partDigits = Math.max(2, Integer.toString(totalParts).length());
+        }
+
+        void openPart(int partIndex) throws IOException {
+            if (sink != null) {
+                totalLines += sink.lineCount();
+                sink.close();
+                sink = null;
+            }
+            currentPart = partIndex;
+            if (totalParts <= 1) {
+                file = dir.resolve(baseName + ".txt");
+            } else {
+                String fmt = "%s.part-%0" + partDigits + "d.txt";
+                file = dir.resolve(String.format(java.util.Locale.ROOT, fmt, baseName, partIndex + 1));
+            }
+            int from = partIndex * PART_SIZE;
+            int to = Math.min(placements.size(), from + PART_SIZE);
+            sink = new ExportQueue.StreamingSink(file, totalParts <= 1);
+            writeHeader(folderName, placements.subList(from, to), partIndex + 1, totalParts, sink);
         }
 
         void startNext() {
@@ -143,6 +176,17 @@ public final class FolderExport {
                 current = null;
                 finish(this);
                 return;
+            }
+            int targetPart = next / PART_SIZE;
+            if (targetPart != currentPart) {
+                try {
+                    openPart(targetPart);
+                } catch (IOException e) {
+                    HeavymaticaMod.LOGGER.warn("could not open folder export part {}", targetPart + 1, e);
+                    current = null;
+                    finish(this);
+                    return;
+                }
             }
             current = placements.get(next);
             startCurrent();
@@ -167,15 +211,26 @@ public final class FolderExport {
 
     private static void finish(Job j) {
         running = null;
-        try (ExportQueue.StreamingSink sink = j.sink) {
-            long lines = sink.lineCount();
-            String head = (j.sink.copiedToClipboard() ? "Copied " : "Saved ") + "folder " + j.folderName + ": "
-                    + j.written + " heavymatics (" + lines + " lines)";
-            if (sink.copiedToClipboard()) {
-                Minecraft.getInstance().keyboardHandler.setClipboard(sink.clipboardText());
-                ExportQueue.chat(head + ", also saved to " + j.file);
+        try {
+            boolean copied = false;
+            long lines = j.totalLines;
+            if (j.sink != null) {
+                try (ExportQueue.StreamingSink sink = j.sink) {
+                    lines += sink.lineCount();
+                    if (j.totalParts <= 1 && sink.copiedToClipboard()) {
+                        copied = ExportQueue.trySetClipboard(sink.clipboardText());
+                    }
+                }
+            }
+            if (j.totalParts > 1) {
+                ExportQueue.chat("Saved " + j.folderName + ": " + j.written + " heavymatics in " + j.totalParts
+                        + " parts (" + lines + " lines) to " + j.dir.resolve(j.baseName + ".part-*.txt"));
+            } else if (copied) {
+                ExportQueue.chat("Copied folder " + j.folderName + ": " + j.written + " heavymatics (" + lines
+                        + " lines), also saved to " + j.file);
             } else {
-                ExportQueue.chat(head + " to " + j.file + " (too large for clipboard)");
+                ExportQueue.chat("Saved folder " + j.folderName + ": " + j.written + " heavymatics (" + lines
+                        + " lines) to " + j.file + " (too large for clipboard)");
             }
         } catch (IOException e) {
             HeavymaticaMod.LOGGER.warn("could not finalize folder export", e);

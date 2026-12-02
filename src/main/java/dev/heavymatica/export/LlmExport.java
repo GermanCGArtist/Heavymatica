@@ -56,8 +56,7 @@ public final class LlmExport {
         try (ExportQueue.StreamingSink sink = new ExportQueue.StreamingSink(file)) {
             LlmExportText.writeTo(p, scans, sink);
             long lines = sink.lineCount();
-            if (sink.copiedToClipboard()) {
-                Minecraft.getInstance().keyboardHandler.setClipboard(sink.clipboardText());
+            if (sink.copiedToClipboard() && ExportQueue.trySetClipboard(sink.clipboardText())) {
                 ExportQueue.chat("Copied " + p.presetName() + " for Manhattan / LLM (" + lines + " lines), also saved to " + file);
             } else {
                 ExportQueue.chat("Saved " + p.presetName() + " for Manhattan / LLM (" + lines + " lines) to " + file + " (too large for clipboard)");
