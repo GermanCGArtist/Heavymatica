@@ -19,6 +19,14 @@ public final class ExportQueue {
     /** Cap clipboard copies safely below LWJGL's 64 KB MemoryStack used by SDL_SetClipboardText (UTF-8 can be up to 4 bytes/char). */
     public static final int MAX_CLIPBOARD_CHARS = 32_000;
 
+    /** Live progress of the currently running export, for the HUD progress bar. */
+    public record Progress(String label, int done, int total, float fraction, int queued) {}
+
+    public static Progress activeProgress() {
+        Progress p = FolderExport.progress();
+        return p != null ? p : LlmExport.progress();
+    }
+
     private record Entry(String label, Runnable start) {}
 
     private static final Deque<Entry> QUEUE = new ArrayDeque<>();

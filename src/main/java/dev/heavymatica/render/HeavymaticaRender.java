@@ -10,5 +10,6 @@ public final class HeavymaticaRender {
         WireframeRenderer.init();
         HazardHighlighter.init();
         CutawayMask.init();
+        ExportProgressHud.init();
     }
 }

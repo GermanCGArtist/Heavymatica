@@ -100,6 +100,16 @@ public final class FolderExport {
         return running != null;
     }
 
+    /** Live progress of the running folder/group export, or null when idle. */
+    public static ExportQueue.Progress progress() {
+        Job j = running;
+        if (j == null) return null;
+        int total = j.placements.size();
+        float cur = j.current != null ? Math.max(0f, TerrainScanner.progress(j.current)) : 0f;
+        float frac = total <= 0 ? 0f : Math.min(1f, (j.next + cur) / total);
+        return new ExportQueue.Progress(j.folderName, j.written, total, frac, ExportQueue.pendingCount());
+    }
+
     /** Called every client tick: restarts the current scan if it was unexpectedly dropped while still in a world. */
     static void tick() {
         Job j = running;

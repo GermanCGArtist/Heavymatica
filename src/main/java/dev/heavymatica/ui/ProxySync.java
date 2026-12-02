@@ -256,6 +256,7 @@ public final class ProxySync {
                     // keeps ON
                 }
             }
+            if (v.hidden()) p.setEnabled(false);
             PlacementStore.add(p);
             VitruviusApi.setObjectData(v.id(), dataFor(p.id()));
             State st = new State();
@@ -292,6 +293,7 @@ public final class ProxySync {
                 st.lastPlacement = p.transform();
                 st.lastHidden = v.hidden();
                 STATES.put(p.id(), st);
+                if (p.enabled() == v.hidden()) p.setEnabled(!v.hidden());
                 // first sight of an object that was saved with a project: the placement is what was saved by Heavymatica,
                 // so the object follows it
                 Transform pose = nodePose(p);

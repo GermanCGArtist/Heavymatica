@@ -16,20 +16,32 @@ import java.util.List;
  * config/heavymatica/exports/ and copies it to the clipboard when within size limits. Client thread only.
  */
 public final class LlmExport {
+    private static volatile HeavymaticPlacement activePlacement;
+
     private LlmExport() {}
 
     /** Enqueues the export; progress and the result are reported in chat. */
     public static void start(HeavymaticPlacement placement) {
         ExportQueue.enqueue(placement.presetName(), () -> {
+            activePlacement = placement;
             ExportQueue.chat("Scanning " + placement.presetName() + "...");
             TerrainScanner.start(placement, scans -> {
                 try {
                     finish(placement, scans);
                 } finally {
+                    if (activePlacement == placement) activePlacement = null;
                     ExportQueue.finishCurrent();
                 }
             });
         });
+    }
+
+    /** Live progress of the running single-placement export, or null when idle. */
+    public static ExportQueue.Progress progress() {
+        HeavymaticPlacement p = activePlacement;
+        if (p == null) return null;
+        float frac = Math.max(0f, TerrainScanner.progress(p));
+        return new ExportQueue.Progress(p.presetName(), 0, 1, frac, ExportQueue.pendingCount());
     }
 
     /** 0..1 while an export of this placement is scanning, -1 otherwise (for a progress label on the button). */
@@ -44,6 +56,7 @@ public final class LlmExport {
             FolderExport.tick();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            activePlacement = null;
             TerrainScanner.cancelAll();
             FolderExport.cancel();
             ExportQueue.clear();
