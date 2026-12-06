@@ -7,6 +7,7 @@
   "authors": ["GermanCGArtist"],
   "contact": { "sources": "https://github.com/GermanCGArtist/Heavymatica" },
   "license": "MIT",
+  "icon": "assets/heavymatica/icon.png",
   "environment": "client",
   "entrypoints": { "client": ["dev.heavymatica.HeavymaticaMod"] },
   "mixins": ["heavymatica.mixins.json"],
