@@ -1,5 +1,14 @@
 # Heavymatica
 
+> [!WARNING]
+> **Retired & Merged into [Vitruvius](https://github.com/GermanCGArtist/Vitruvius)**
+>
+> Heavymatica has been archived and merged directly into **Vitruvius 2.0+** (`provides: ["heavymatica"]`) for Minecraft 26.3.
+> Vitruvius now ships its own standalone schematic rendering engine and built-in Heavymatics — standalone Heavymatica, Litematica, and malilib are no longer required.
+>
+> Download the latest releases and report issues at **https://github.com/GermanCGArtist/Vitruvius**.
+
+
 ## What it is
 
 Heavymatica is a client-side Fabric addon for Litematica and Vitruvius. A **heavymatic** is a named preset of one or more boxes, with a role: dig, clear, flood, fill, protect or stairs. You place it in the world, it shows as wireframes, and you can send its areas to the Manhattan script mod as saved areas.
